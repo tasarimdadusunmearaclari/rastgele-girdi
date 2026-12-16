@@ -211,9 +211,9 @@ const store = {
 };
 
 /* ---------- Kaynaklar ---------- */
-async function getJSON(url, ms = 7000) {
+async function getJSON(url, ms = 7000, headers) {
   const c = new AbortController(); const t = setTimeout(() => c.abort(), ms);
-  try { const r = await fetch(url, { signal: c.signal }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+  try { const r = await fetch(url, { signal: c.signal, headers }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
   finally { clearTimeout(t); }
 }
 function strip(html) {
@@ -285,6 +285,122 @@ async function met(tur = 'sanat', q = null) {
   throw new Error('Met uygun eser bulamadı');
 }
 
+/* ---------- museo.app'in taradığı müzeler (yalnızca kamu malı / CC0) ----------
+   Görseller indirilmez: tarayıcı müzenin kendi API'sinden rastgele bir eser seçer,
+   görseli müzenin sunucusundan yükler. Anahtar gerektirmeyen ve tarayıcıya açık (CORS) kaynaklar. */
+const birini = a => a[Math.floor(Math.random() * a.length)];
+const rnd = n => Math.floor(Math.random() * Math.max(1, n));
+const oranOk = (w, h) => !(w > 0 && h > 0) || (w / h > 0.55 && w / h < 2.1);
+
+/* Cleveland Museum of Art: CC0 resim, desen ve baskılar (yaklaşık sayılar; rastgele sayfa boş dönmesin diye biraz eksik) */
+const CMA_TUR = [['Painting', 3900], ['Drawing', 1950], ['Print', 10800]];
+async function cleveland(tur = 'sanat') {
+  for (let i = 0; i < 3; i++) {
+    const [tip, n] = birini(CMA_TUR);
+    const j = await getJSON('https://openaccess-api.clevelandart.org/api/artworks/?cc0=1&has_image=1&type=' + tip
+      + '&limit=10&skip=' + rnd(n - 10) + '&fields=id,title,creators,creation_date,url,images');
+    for (const o of karistir((j.data || []).slice())) {
+      const w = o.images && o.images.web;
+      if (!w || !w.url || gorulen.has('cma' + o.id) || !oranOk(+w.width, +w.height)) continue;
+      gorulen.add('cma' + o.id);
+      const c = (o.creators || [])[0];
+      return { tur, src: w.url, b: o.title, y: c ? c.description : '', d: o.creation_date || '', l: 'CC0 (Public Domain)',
+        k: o.url, s: 'Cleveland Museum of Art', canli: true };
+    }
+  }
+  throw new Error('Cleveland uygun eser bulamadı');
+}
+
+/* Minneapolis Institute of Art: kamu malı resimler (~2600) */
+async function mia(tur = 'sanat') {
+  for (let i = 0; i < 3; i++) {
+    const j = await getJSON('https://search.artsmia.org/classification:Paintings%20rights_type:%22Public%20Domain%22%20image:valid?size=10&from=' + rnd(2550));
+    for (const h of karistir(((j.hits && j.hits.hits) || []).slice())) {
+      const o = h._source || {}, id = +h._id;
+      if (!id || gorulen.has('mia' + id) || !oranOk(o.image_width, o.image_height)) continue;
+      gorulen.add('mia' + id);
+      return { tur, src: 'https://' + (id % 7) + '.api.artsmia.org/800/' + id + '.jpg', b: o.title, y: o.artist || '',
+        d: o.dated || '', l: 'Public Domain', k: 'https://collections.artsmia.org/art/' + id, s: 'Minneapolis Institute of Art', canli: true };
+    }
+  }
+  throw new Error('Mia uygun eser bulamadı');
+}
+
+/* Rijksmuseum (Linked Art): rastgele bir on yılda yapılmış resimler; kayıt görseli, lisansı, İngilizce adı ve ressamı birlikte verir */
+const RIJKS_LA = { Accept: 'application/ld+json' };
+const AAT_EN = 'http://vocab.getty.edu/aat/300388277';
+async function rijks(tur = 'sanat') {
+  for (let i = 0; i < 3; i++) {
+    const s = await getJSON('https://data.rijksmuseum.nl/search/collection?type=painting&imageAvailable=true&creationDate=' + (155 + rnd(36)) + '*', 9000);
+    for (const it of karistir((s.orderedItems || []).slice()).slice(0, 3)) {
+      if (gorulen.has(it.id)) continue;
+      gorulen.add(it.id);
+      const o = await getJSON(it.id, 9000, RIJKS_LA);
+      let src = null, lisans = '', sayfa = null;
+      for (const sb of o.subject_of || []) for (const dc of sb.digitally_carried_by || []) {
+        const ap = dc.access_point && dc.access_point[0] && dc.access_point[0].id;
+        if (!ap) continue;
+        if (dc.format === 'text/html') sayfa = sayfa || ap;
+        else if (/\/full\/max\//.test(ap)) { src = ap; lisans = JSON.stringify(dc.referred_to_by || ''); }
+      }
+      if (!src || !/creativecommons\.org\/publicdomain/.test(lisans)) continue;
+      const adlar = (o.identified_by || []).filter(x => x.type === 'Name' && x.content);
+      const ad = adlar.find(x => (x.language || []).some(l => l.id === AAT_EN)) || adlar[0];
+      const pb = o.produced_by || {};
+      const kisiler = (pb.part || []).flatMap(p => p.carried_out_by || []).map(k => {
+        const n = (k.notation || []).find(x => x['@language'] === 'en') || (k.notation || [])[0]; return n && n['@value'];
+      }).filter(Boolean);
+      const t = pb.timespan && (pb.timespan.identified_by || [])[0];
+      return { tur, src: src.replace('/full/max/', '/full/1000,/'), b: ad ? ad.content : '', y: [...new Set(kisiler)].join(', '),
+        d: t ? t.content : '', l: /publicdomain\/zero/.test(lisans) ? 'CC0 (Public Domain)' : 'Public Domain',
+        k: sayfa ? sayfa.replace('/nl/collectie/object/', '/en/collection/object/') : it.id, s: 'Rijksmuseum', canli: true };
+    }
+  }
+  throw new Error('Rijksmuseum uygun eser bulamadı');
+}
+
+/* Wellcome Collection: 18.–19. yy. doğa resimleri ve bilim gravürleri. [arama, yaklaşık sonuç sayısı]
+   Arama açıklamaları da taradığı için sonuçlar başlıktan süzülür:
+   doğada başlıkta bilimsel ad, mekanizmada "Clocks:", "Engineering:" gibi konu başlığı aranır. */
+const WELLCOME = {
+  doga: [['fungi', 330], ['flowering stem', 1100], ['coloured etching plant', 400], ['beetles', 85], ['butterfly', 80], ['moths', 620]],
+  mekanizma: [['clocks', 310], ['loom', 100], ['engineering', 390], ['hydraulics', 80], ['steam engine', 55], ['pump', 145],
+    ['machinery', 380], ['textiles machine', 22]]
+};
+const WELLCOME_UYGUN = {
+  doga: /\(([A-Z][a-z]+ [a-z]+|[A-Z][a-z]+ species)\)|\b(order|family|genus) [A-Z][a-z]+/,
+  mekanizma: /^(Clocks|Engineering|Civil engineering|Mechanical engineering|Machinery|Mechanics|Hydraulics|Pneumatics|Textiles|Optics|Agriculture|Farming|Mining|Printing|Navigation|Physics|Steam|Mills|Architecture|Industry|Metallurgy|Horology|Watches|Locks)\b[^:]*:|^An? (printing press|loom|windmill|steam engine|pump)/
+};
+/* Tıp koleksiyonu: sınıfta rastgele açılınca rahatsız edebilecek (anatomi, hastalık, ölüm) ve
+   konudan sapan (hiciv, mitoloji, kitap kaydı) görselleri de ele */
+const WELLCOME_ELE = /anatom|disease|surg|dissect|corps|cadaver|skelet|skull|bone|vaccin|patient|wound|injur|sick|\bill(ness)?\b|medic|pharma|hospital|asylum|death|dead|dying|\bkill|blood|birth|pregnan|nude|naked|caricatur|satir|cartoon|venus|cherub|nymph|neptune|\/ by |\/ \[|dictionary|herbal;|treatise|lecture/i;
+async function wellcome(tur) {
+  for (let i = 0; i < 3; i++) {
+    const [q, n] = birini(WELLCOME[tur]);
+    const j = await getJSON('https://api.wellcomecollection.org/catalogue/v2/images?query=' + encodeURIComponent(q)
+      + '&locations.license=cc0,pdm&pageSize=30&page=' + (1 + rnd(Math.ceil(n / 30))) + '&include=source.contributors', 9000);
+    for (const o of karistir((j.results || []).slice())) {
+      const th = o.thumbnail, w = o.source || {}, ar = o.aspectRatio, ad = w.title || '';
+      if (!th || !th.url || gorulen.has('wc' + o.id) || (ar && (ar < 0.55 || ar > 2.1))) continue;
+      if (!WELLCOME_UYGUN[tur].test(ad) || WELLCOME_ELE.test(ad)) continue;
+      gorulen.add('wc' + o.id);
+      const kisiler = (w.contributors || []).map(c => c.agent && c.agent.label).filter(Boolean);
+      // "Konu: açıklama. Teknik by Sanatçı" → ad ve künye
+      const [bas, ...kalan] = ad.replace(/\.\s*$/, '').split(/\.\s+(?=[A-Z])/);
+      return { tur, src: th.url.replace('/info.json', '/full/!1000,1000/0/default.jpg'), b: bas,
+        y: kalan.join('. ') || kisiler.join(', '), d: '', l: (th.license && th.license.label) || 'Public Domain',
+        k: 'https://wellcomecollection.org/works/' + w.id, s: 'Wellcome Collection', canli: true };
+    }
+  }
+  throw new Error('Wellcome uygun görsel bulamadı');
+}
+
+/* Bir müze yanıt vermezse girdi kaybolmasın: türün asıl kaynağına dön */
+async function yaDa(f, yedek) {
+  try { const it = await f(); await loadImg(it.src); return it; } // görseli yüklenmeyen eser de yedeğe düşsün
+  catch { return yedek(); }
+}
+
 /* Kategori listelerinden ağırlıklı seçim. [kategori, ağırlık, büyük mü]
    Küçük kategorilerin tüm listesi bir kez alınır; büyük olanlardan rastgele 50'lik dilimler alınır. */
 const DOGA = [
@@ -337,11 +453,19 @@ async function kategoriden(KAT, tur, png = false) {
 }
 async function canli(tur) {
   if (tur === 'foto') return commons('Category:Featured pictures on Wikimedia Commons', 'foto');
-  if (tur === 'doga') return kategoriden(DOGA, 'doga');
-  if (tur === 'mekanizma') return Math.random() < 0.75
-    ? kategoriden(MEKANIZMA, 'mekanizma', true)
-    : met('mekanizma', MET_MEKANIZMA[Math.floor(Math.random() * MET_MEKANIZMA.length)]);
-  return met('sanat');
+  const r = Math.random();
+  if (tur === 'doga') return r < 0.7 ? kategoriden(DOGA, 'doga')
+    : yaDa(() => wellcome('doga'), () => kategoriden(DOGA, 'doga'));
+  if (tur === 'mekanizma') {
+    const commonsM = () => kategoriden(MEKANIZMA, 'mekanizma', true);
+    if (r < 0.6) return commonsM();
+    if (r < 0.85) return yaDa(() => wellcome('mekanizma'), commonsM);
+    return yaDa(() => met('mekanizma', birini(MET_MEKANIZMA)), commonsM);
+  }
+  // Sanat: Met %35, Cleveland %25, Rijksmuseum %22, Minneapolis %18
+  // (Chicago Sanat Enstitüsü denendi: API'si ve görsel sunucusu tarayıcıdan gelen istekleri Cloudflare ile engelliyor.)
+  const muze = r < 0.35 ? met : r < 0.6 ? cleveland : r < 0.82 ? rijks : mia;
+  return muze === met ? met('sanat') : yaDa(() => muze('sanat'), () => met('sanat'));
 }
 function havuzdan(tur, ozel) {
   const list = HAVUZ.map((x, i) => [x, i]).filter(([x]) => x.t === tur && (!ozel || x.o));
