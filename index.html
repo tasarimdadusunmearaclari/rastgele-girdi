@@ -278,7 +278,7 @@ async function met(tur = 'sanat', q = null) {
       if (gorulen.has('met' + id)) continue;
       gorulen.add('met' + id);
       const o = await getJSON('https://collectionapi.metmuseum.org/public/collection/v1/objects/' + id);
-      if (o.isPublicDomain && o.primaryImageSmall)
+      if (o.isPublicDomain && o.primaryImageSmall && !UYGUNSUZ.test(o.title + ' ' + (o.tags || []).map(t => t.term).join(' ')))
         return { tur, src: o.primaryImageSmall, b: o.title, y: o.artistDisplayName, d: o.objectDate, l: 'CC0 (Public Domain)', k: o.objectURL, s: 'The Metropolitan Museum of Art', canli: true };
     }
   }
@@ -314,7 +314,7 @@ async function cleveland(tur = 'sanat') {
 /* Minneapolis Institute of Art: kamu malı resimler (~2600) */
 async function mia(tur = 'sanat') {
   for (let i = 0; i < 3; i++) {
-    const j = await getJSON('https://search.artsmia.org/classification:Paintings%20rights_type:%22Public%20Domain%22%20image:valid?size=10&from=' + rnd(2550));
+    const j = await getJSON('https://search.artsmia.org/classification:Paintings%20rights_type:%22Public%20Domain%22%20image:valid%20NOT%20erotic%20NOT%20shunga?size=10&from=' + rnd(2550));
     for (const h of karistir(((j.hits && j.hits.hits) || []).slice())) {
       const o = h._source || {}, id = +h._id;
       if (!id || gorulen.has('mia' + id) || !oranOk(o.image_width, o.image_height)) continue;
@@ -396,9 +396,135 @@ async function wellcome(tur) {
 }
 
 /* Bir müze yanıt vermezse girdi kaybolmasın: türün asıl kaynağına dön */
+/* Sınıfta rastgele açılmaması gereken eserler (ör. Japon shunga baskıları) başlıktan elenir */
+const UYGUNSUZ = /erotic|shunga|sexual|sex scene|pornograph|lovemaking|making love|brothel|courtesan.*\b(bed|love)|spring pictures?|makura-?e/i;
 async function yaDa(f, yedek) {
-  try { const it = await f(); await loadImg(it.src); return it; } // görseli yüklenmeyen eser de yedeğe düşsün
+  try {
+    const it = await f();
+    if (UYGUNSUZ.test((it.b || '') + ' ' + (it.y || ''))) throw new Error('uygunsuz');
+    await loadImg(it.src); return it; // görseli yüklenmeyen eser de yedeğe düşsün
+  }
   catch { return yedek(); }
+}
+
+/* Bir aramadan gelen adayları sakla, sıradaki istekte yeni sorgu atmadan kullan (istek sınırlarını korur) */
+const adayListe = {};
+async function adaylar(anahtar, getir) {
+  if (!adayListe[anahtar] || !adayListe[anahtar].length) adayListe[anahtar] = karistir(await getir());
+  return adayListe[anahtar];
+}
+
+/* ---------- NASA Image and Video Library (anahtar gerekmez; NASA görselleri telifsizdir) ----------
+   [arama, yaklaşık sonuç]. Sayfa sınırı: 10.000 sonuç. */
+const NASA = {
+  foto: [['nebula', 310], ['galaxy', 1700], ['earth from space', 9000], ['aurora', 800], ['mars surface', 3300], ['jupiter', 2600],
+    ['hurricane', 1800], ['volcano', 1200], ['glacier', 360], ['city lights night', 200], ['saturn', 1500], ['lightning', 1400]],
+  mekanizma: [['rocket engine', 8800], ['wind tunnel', 1400], ['rover', 7300], ['test stand', 3300], ['landing gear', 2100],
+    ['robotic arm', 3600], ['telescope mirror', 380], ['engine test', 7400], ['spacecraft assembly', 6300]]
+};
+// Toplantı, tören, portre, çizim ve başkasına ait telifli görseller elenir
+const NASA_ELE = /portrait|press conference|meeting|ceremony|visit|award|headshot|briefing|panel discussion|panelist|speak|tour\b|reception|celebrat|students|interview|workshop|signing|official|team photo|group photo|administrator|presentation|forum|town hall|illustration|artist'?s (concept|rendering|impression)|rendering|animation|infographic|by the numbers|fact sheet|\bgraphic|chart|plaque|diagram|logo|poster|patch|emblem|insignia|copyright|©/i;
+async function nasa(tur) {
+  for (let i = 0; i < 3; i++) {
+    const [q, n] = birini(NASA[tur]);
+    const L = await adaylar('nasa' + q, async () => {
+      const j = await getJSON('https://images-api.nasa.gov/search?media_type=image&page_size=30&q=' + encodeURIComponent(q)
+        + '&page=' + (1 + rnd(Math.min(Math.ceil(n / 30), 330))), 9000);
+      return (j.collection && j.collection.items) || [];
+    });
+    while (L.length) {
+      const it = L.pop(), d = (it.data || [])[0] || {};
+      if (!d.nasa_id || gorulen.has('nasa' + d.nasa_id) || gorulen.has('nasaT' + d.title) || NASA_ELE.test((d.title || '') + ' ' + (d.description || ''))) continue;
+      const linkler = (it.links || []).filter(l => l.render === 'image');
+      const sec = linkler.find(l => /~medium\./.test(l.href)) || linkler.find(l => /~orig\./.test(l.href) && l.width <= 2600)
+        || linkler.find(l => /~small\./.test(l.href));
+      if (!sec || !oranOk(sec.width, sec.height)) continue;
+      gorulen.add('nasa' + d.nasa_id);
+      // Aynı olayın çok sayıda karesi art arda gelmesin ("Earth Observation" gibi kısa, genel başlıklar hariç)
+      if ((d.title || '').length > 25) gorulen.add('nasaT' + d.title);
+      // Başlık yalnızca kod ise ("KSC-2009-1082") açıklamanın ilk cümlesini kullan
+      let b = d.title || '';
+      if (!/\s/.test(b.trim())) {
+        // "KENNEDY SPACE CENTER, FLA. -- In the ..." gibi yer satırını at
+        const ilk = strip(d.description || '').replace(/^.{0,60}?\s--\s*/, '').replace(/^[-–—\s]+/, '').split(/\.\s/)[0];
+        if (ilk) b = ilk.length > 140 ? ilk.slice(0, 140).replace(/\s+\S*$/, '') + '…' : ilk;
+      }
+      return { tur, src: sec.href.replace(/^http:/, 'https:'), b, y: d.photographer || d.secondary_creator || (d.center ? 'NASA ' + d.center : 'NASA'),
+        d: (d.date_created || '').slice(0, 4), l: 'Kamu malı (NASA)', k: 'https://images.nasa.gov/details/' + encodeURIComponent(d.nasa_id),
+        s: 'NASA Image and Video Library', canli: true };
+    }
+  }
+  throw new Error('NASA uygun görsel bulamadı');
+}
+
+/* ---------- iNaturalist: doğa gözlemleri (yalnızca CC0 / CC BY / CC BY-SA fotoğraflar) ----------
+   Topluluğun en beğendiği "araştırma düzeyi" gözlemlerden seçilir. [takson no, ad, ağırlık] */
+const INAT = [[47158, 'Böcekler', 3], [47170, 'Mantarlar', 3], [47157, 'Kelebek ve güveler', 2], [47119, 'Örümcekgiller', 1],
+  [47115, 'Yumuşakçalar', 1], [54743, 'Likenler', 1], [311249, 'Kara yosunları', 1], [47685, 'Cıvık mantarlar', 1],
+  [47549, 'Derisidikenliler', 1], [47534, 'Knidliler', 1]];
+const INAT_LISANS = { 'cc0': 'CC0', 'cc-by': 'CC BY', 'cc-by-sa': 'CC BY-SA' };
+async function inat(tur = 'doga') {
+  for (let i = 0; i < 3; i++) {
+    let r = Math.random() * INAT.reduce((s, x) => s + x[2], 0), tx = INAT[0];
+    for (const x of INAT) { if ((r -= x[2]) < 0) { tx = x; break; } }
+    const L = await adaylar('inat' + tx[0], async () => {
+      const j = await getJSON('https://api.inaturalist.org/v1/observations?taxon_id=' + tx[0]
+        + '&photo_license=cc0,cc-by,cc-by-sa&quality_grade=research&order_by=votes&per_page=30&locale=tr&page=' + (1 + rnd(30)), 9000);
+      return j.results || [];
+    });
+    while (L.length) {
+      const o = L.pop(), p = (o.photos || [])[0], t = o.taxon || {};
+      if (!p || !p.url || !INAT_LISANS[p.license_code] || gorulen.has('inat' + o.id)) continue;
+      const boy = p.original_dimensions || {};
+      if (!oranOk(boy.width, boy.height)) continue;
+      gorulen.add('inat' + o.id);
+      const ad = t.preferred_common_name ? t.preferred_common_name + ' (' + t.name + ')' : (t.name || tx[1]);
+      let kim = (p.attribution || '').replace(/^\(c\)\s*/i, '').replace(/,\s*(some|no) rights reserved.*$/i, '');
+      if (!kim || /rights reserved/i.test(kim)) kim = (o.user && (o.user.name || o.user.login)) || '';
+      return { tur, src: p.url.replace(/\/square\.(jpe?g|png)/i, '/large.$1'), b: ad, y: kim, d: (o.observed_on || '').slice(0, 4),
+        l: INAT_LISANS[p.license_code], k: 'https://www.inaturalist.org/observations/' + o.id, s: 'iNaturalist', canli: true };
+    }
+  }
+  throw new Error('iNaturalist uygun gözlem bulamadı');
+}
+
+/* ---------- Science Museum Group (Londra): makine, alet ve bilimsel cihaz fotoğrafları ----------
+   Görseller çoğunlukla CC BY-NC-SA 4.0 (ticari olmayan kullanım serbest); lisansı CC olmayan görsel alınmaz. */
+const SMG = ['steam engine', 'clock', 'gear', 'calculating machine', 'typewriter', 'sewing machine', 'camera', 'microscope',
+  'telescope', 'loom', 'lock', 'engine model', 'locomotive model', 'scientific instrument', 'radio', 'telephone'];
+// Koleksiyonda tıp eşyaları da var: sınıfta rahatsız edebilecekleri ele
+const SMG_ELE = /medic|surg|pharma|anatom|dental|dentist|obstet|gynae|human remains|skull|amulet|prosthe|veterin|psychiat|torture|weapon|\bgun\b|firearm|pistol|rifle|ammunition|bomb/i;
+const smgSayfa = {};
+async function smg(tur = 'mekanizma') {
+  for (let i = 0; i < 3; i++) {
+    const q = birini(SMG);
+    const L = await adaylar('smg' + q, async () => {
+      const sayfa = smgSayfa[q] ? 1 + rnd(Math.min(smgSayfa[q], 40)) : 1;
+      const j = await getJSON('https://collection.sciencemuseumgroup.org.uk/search/images?q=' + encodeURIComponent(q)
+        + '&page%5Bsize%5D=25&page%5Bnumber%5D=' + sayfa, 9000, { Accept: 'application/json' });
+      smgSayfa[q] = (j.meta && j.meta.total_pages) || 1;
+      return j.data || [];
+    });
+    while (L.length) {
+      const o = L.pop(), a = o.attributes || {}, m = (a.multimedia || [])[0];
+      const im = m && m['@processed'] && (m['@processed'].large || m['@processed'].medium);
+      const lis = m && m.legal && m.legal.rights && m.legal.rights[0] && m.legal.rights[0].licence;
+      if (!im || !im.location || !/^CC/.test(lis || '') || gorulen.has('smg' + o.id)) continue;
+      const basliklar = [].concat(a.title || []), bs = basliklar.find(x => x.primary) || basliklar[0] || {};
+      const kat = [].concat(a.category || []).map(x => x.name || x.value || '').join(' ');
+      if (!bs.value || SMG_ELE.test(bs.value + ' ' + kat)) continue;
+      const olc = (im.measurements && im.measurements.dimensions) || [];
+      const gen = (olc.find(x => x.dimension === 'width') || {}).value, yuk = (olc.find(x => x.dimension === 'height') || {}).value;
+      if (!oranOk(gen, yuk)) continue;
+      gorulen.add('smg' + o.id);
+      const c = a.creation || {};
+      const yapan = [].concat(c.maker || []).map(x => (x.summary && x.summary.title) || (x.name && x.name[0] && x.name[0].value)).filter(Boolean)[0] || '';
+      const tarih = [].concat(c.date || [])[0];
+      return { tur, src: 'https://coimages.sciencemuseumgroup.org.uk/' + im.location, b: bs.value, y: yapan, d: tarih ? tarih.value : '',
+        l: lis, k: (o.links && o.links.self) || 'https://collection.sciencemuseumgroup.org.uk/objects/' + o.id, s: 'Science Museum Group', canli: true };
+    }
+  }
+  throw new Error('Science Museum uygun nesne bulamadı');
 }
 
 /* Kategori listelerinden ağırlıklı seçim. [kategori, ağırlık, büyük mü]
@@ -452,14 +578,26 @@ async function kategoriden(KAT, tur, png = false) {
   throw new Error('Kategoriden görsel bulunamadı');
 }
 async function canli(tur) {
-  if (tur === 'foto') return commons('Category:Featured pictures on Wikimedia Commons', 'foto');
   const r = Math.random();
-  if (tur === 'doga') return r < 0.7 ? kategoriden(DOGA, 'doga')
-    : yaDa(() => wellcome('doga'), () => kategoriden(DOGA, 'doga'));
+  // Fotoğraf: Commons öne çıkan %75, NASA %25
+  if (tur === 'foto') {
+    const commonsF = () => commons('Category:Featured pictures on Wikimedia Commons', 'foto');
+    return r < 0.75 ? commonsF() : yaDa(() => nasa('foto'), commonsF);
+  }
+  // Doğa: Commons %40, iNaturalist %40, Wellcome %20
+  if (tur === 'doga') {
+    const commonsD = () => kategoriden(DOGA, 'doga');
+    if (r < 0.4) return commonsD();
+    if (r < 0.8) return yaDa(() => inat('doga'), commonsD);
+    return yaDa(() => wellcome('doga'), commonsD);
+  }
+  // Mekanizma: Commons %40, Science Museum %25, Wellcome %15, NASA %10, Met %10
   if (tur === 'mekanizma') {
     const commonsM = () => kategoriden(MEKANIZMA, 'mekanizma', true);
-    if (r < 0.6) return commonsM();
-    if (r < 0.85) return yaDa(() => wellcome('mekanizma'), commonsM);
+    if (r < 0.4) return commonsM();
+    if (r < 0.65) return yaDa(() => smg('mekanizma'), commonsM);
+    if (r < 0.8) return yaDa(() => wellcome('mekanizma'), commonsM);
+    if (r < 0.9) return yaDa(() => nasa('mekanizma'), commonsM);
     return yaDa(() => met('mekanizma', birini(MET_MEKANIZMA)), commonsM);
   }
   // Sanat: Met %35, Cleveland %25, Rijksmuseum %22, Minneapolis %18
